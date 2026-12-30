@@ -1,0 +1,60 @@
+namespace bldx
+
+test "installed executable names stay in the managed bin directory" {
+    for name in ["tool", "tool-name", "tool.exe", "_tool", "9tool"] { validate_install_name(name)? }
+    for name in ["", ".", "..", ".hidden", "-flag", "../tool", "/tool", "a/b", "a\\b", "a b", "a\nb", "é", "a:b"] {
+        assert (try validate_install_name(name)).is_err()
+    }
+}
+
+test "install options work after the command without becoming executable arguments" {
+    let global = cli.parse<Options>(["--cache-dir", "/cache", "install", "--name", "tool", "--locked", "--path", "apps/tool", "github:owner/repo#v1"])?
+    let selected = install_options(global)?
+    assert selected.name == "tool"
+    assert selected.locked
+    assert selected.path == "apps/tool"
+    assert selected.cache_dir == "/cache"
+    assert selected.words == ["github:owner/repo#v1"]
+}
+
+test "install options do not require a command name" {
+    let global = cli.parse<Options>(["install", "--locked", "github:owner/repo"])?
+    let selected = install_options(global)?
+    assert selected.name.is_empty()
+    assert selected.locked
+    assert selected.words == ["github:owner/repo"]
+}
+
+test "package name inference ignores dependency names comments and escaped strings" {
+    assert manifest_string("Package { // name: \"wrong\"\n deps: [Dep { name: \"dependency\" }], name: \"my-tool\" }", "name")? == .Some("my-tool")
+    assert manifest_string("Package { name: \"escaped\\u002dtool\" }", "name")? == .Some("escaped-tool")
+    assert manifest_string("Package { entry: \"tool.main\" }", "name")? == .None
+    for text in ["Package { name: \"a\", name: \"b\" }", "Package { name: expression }", "Package { name: \"unterminated }"] {
+        assert (try manifest_string(text, "name")).is_err()
+    }
+}
+
+test "package name inference refuses missing invalid and ambiguous names" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo")?
+        let missing: Option<str> = try package_install_name("/repo")
+        assert missing.is_none()
+        for manifest in ["Package {}", "Package { name: \"\" }", "Package { name: \"../escape\" }"] {
+            std.sys.write_text("/repo/package.blood", manifest)?
+            let invalid: Option<str> = try package_install_name("/repo")
+            assert invalid.is_none()
+        }
+        std.sys.write_text("/repo/package.blood", "Package { name: \"real-tool\" }")?
+        assert package_install_name("/repo")? == "real-tool"
+    }
+}
+
+test "install receipt records update policy and source" {
+    let receipt = InstallReceipt { name: "tool", url: "https://example.com/tool", revision: "v1", path: "apps/tool", entry: "tool.main", dev: false, locked: true, commit: "abc" }
+    let decoded = std.json.decode<InstallReceipt>(std.json.encode(receipt))?
+    assert decoded.schema == 1
+    assert decoded.name == "tool"
+    assert decoded.revision == "v1"
+    assert decoded.locked
+    assert decoded.entry == "tool.main"
+}
