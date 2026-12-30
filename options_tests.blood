@@ -1,0 +1,45 @@
+namespace bldx
+
+test "repo shorthand and ref normalize" {
+    let parsed = source("git:github.com/scaryrawr/media-mcp#v1.0", "")?
+    assert parsed.url == "https://github.com/scaryrawr/media-mcp"
+    assert parsed.revision == "v1.0"
+    assert source("github:owner/repo", "main")?.url == "https://github.com/owner/repo"
+    assert source("git:ssh://git@example.com/repo", "")?.url == "ssh://git@example.com/repo"
+    assert source("git@github.com:owner/repo.git", "")?.url == "git@github.com:owner/repo.git"
+    assert source("git:/repo", "")?.url == "/repo"
+}
+
+test "invalid repo specs and revision expressions are refused" {
+    for spec in ["", "-x", "ext::evil", "http://example.com/repo", "github:owner", "github:/repo", "git:host/repo#", "git:host/repo#a#b", "git:host/repo#--upload-pack=bad", "git:host/repo#HEAD~1", "git:host/repo#../evil", "git:host/repo#x\ny"] {
+        let result = try source(spec, "")
+        assert result.is_err()
+    }
+    assert (try source("git:host/repo#main", "v1")).is_err()
+}
+
+test "package paths cannot traverse or select git internals" {
+    for path in ["/etc", "../app", "app/../../etc", "app/.git", "C:/app", "app\\..\\etc", "app\nx"] {
+        assert (try validate_path(path)).is_err()
+    }
+    for path in ["", ".", "apps/server", "pkg/hello-world"] {
+        validate_path(path)?
+    }
+}
+
+test "all arguments following repo belong to the program" {
+    let parsed = cli.parse<Options>(["--path", "apps/server", "--offline", "git:host/repo", "--path", "not-bldx", "--help", "a b", "--", ""])?
+    assert parsed.path == "apps/server"
+    assert parsed.offline
+    assert parsed.words == ["git:host/repo", "--path", "not-bldx", "--help", "a b", "--", ""]
+}
+
+test "refresh and offline conflict" {
+    assert (try cli.parse<Options>(["--refresh", "--offline", "git:host/repo"])).is_err()
+}
+
+test "cache keys use framed words" {
+    assert digest(["ab", "c"]) != digest(["a", "bc"])
+    assert digest(["repo", "main"]) == digest(["repo", "main"])
+    assert digest(["repo", "main"]).len() == 64
+}

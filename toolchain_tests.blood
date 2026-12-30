@@ -1,0 +1,23 @@
+namespace bldx
+
+test "toolchain extraction ignores comments strings and nested dependencies" {
+    assert manifest_toolchain("Package { // toolchain: \"9.9.9\"\n name: \"toolchain: evil\", deps: [Dep { toolchain: \"8.8.8\" }], toolchain: \"0.0.26\" }")? == "0.0.26"
+    assert manifest_toolchain("Workspace { members: [\"apps/*\"], toolchain // comment\n : \"0.0.27\" }")? == "0.0.27"
+    assert manifest_toolchain("Package { name: \"hi\" }")? == ""
+    assert manifest_toolchain("Package { name: \"escaped \\\" toolchain\", toolchain: \"0.0.26\" }")? == "0.0.26"
+}
+
+test "toolchain versions must be unambiguous and cannot inject environment values" {
+    for manifest in ["Package { toolchain: \"0.0.24\", toolchain: \"0.0.26\" }", "Package { toolchain: \"local\" }", "Package { toolchain: \"0.0.26\\nEVIL=1\" }", "Package { toolchain: \"0..26\" }", "Package { toolchain: something }", "Package { toolchain: \"unterminated }"] {
+        assert (try manifest_toolchain(manifest)).is_err()
+    }
+}
+
+test "workspace pin wins over nested package pin" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/apps/server")?
+        std.sys.write_text("/repo/workspace.blood", "Workspace { toolchain: \"0.0.26\" }")?
+        std.sys.write_text("/repo/apps/server/package.blood", "Package { toolchain: \"0.0.24\" }")?
+        assert toolchain_pin("/repo", "/repo/apps/server")? == "0.0.26"
+    }
+}

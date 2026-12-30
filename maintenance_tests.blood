@@ -1,0 +1,55 @@
+namespace bldx
+
+test "cache commands parse conventional options" {
+    let options = cli.parse<CacheOptions>(["prune", "--max-gb", "0.5", "--dry-run", "--cache-dir", "/cache"])?
+    assert options.action == "prune"
+    assert options.max_gb == "0.5"
+    assert options.dry_run
+    assert options.cache_dir == "/cache"
+    assert cli.parse<CacheOptions>([])?.action == "info"
+}
+
+test "cache sizes accept decimals and reject unsafe conversions" {
+    provide { std.sys.Env.Empty } {
+        assert cache_limit("")? == 5000000000
+        assert cache_limit("0.5")? == 500000000
+        assert cache_limit("0")? == 0
+        for value in ["-1", "NaN", "inf", "1e100", "oops"] {
+            assert (try cache_limit(value)).is_err()
+        }
+    }
+}
+
+test "repository names must be full lowercase hash components" {
+    assert repository_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    for name in ["..", "a/b", "", "short", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+        assert !repository_name(name)
+    }
+}
+
+test "cache sizing does not follow symlinks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cache/sub")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.write_text("/cache/sub/file", "abc")?
+        std.sys.write_text("/outside/file", "this must not be counted")?
+        std.sys.Fs.symlink("/outside", "/cache/link")?
+        let link_size = std.sys.Fs.stat("/cache/link")?.len
+        assert tree_bytes("/cache")? == 3 + link_size
+    }
+}
+
+test "cache ownership requires a regular exact marker" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo")?
+        assert !owned_repository("/repo")?
+        std.sys.write_text("/repo/bldx-owned", "other data")?
+        assert !owned_repository("/repo")?
+        std.sys.write_text("/repo/bldx-owned", REPOSITORY_MARKER)?
+        assert owned_repository("/repo")?
+        std.sys.Fs.remove("/repo/bldx-owned")?
+        std.sys.write_text("/marker", REPOSITORY_MARKER)?
+        std.sys.Fs.symlink("/marker", "/repo/bldx-owned")?
+        assert !owned_repository("/repo")?
+    }
+}
