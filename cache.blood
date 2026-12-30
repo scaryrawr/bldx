@@ -2,10 +2,12 @@ namespace bldx
 
 pub linear struct Prepared {
     executable: str,
+    commit: str,
+    name: str,
     lease: std.os.Fd,
 }
 
-pub fn prepare(options: Options) -> Prepared needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError, std.Malformed } {
+pub fn prepare(options: Options, infer_name: bool = false) -> Prepared needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError, std.Malformed } {
     if options.words.is_empty() {
         refuse("expected a Git repository; see bldx --help")?
     }
@@ -27,14 +29,14 @@ pub fn prepare(options: Options) -> Prepared needs { std.sys.Env, std.sys.Fs, st
         std.sys.Fs.close_quiet(move lease)
         automatic_prune(root, limit)
     }
-    let executable = build_repository(repository, options, url, selected.revision)?
+    let (executable, commit, name) = build_repository(repository, options, url, selected.revision, infer_name)?
     std.sys.write_text(std.path.join(repository, "last-used"), "")?
     // The current repository is already leased, so automatic pruning cannot evict this launch.
     automatic_prune(root, limit)
-    Prepared { executable, lease: move lease }
+    Prepared { executable, commit, name, lease: move lease }
 }
 
-priv fn build_repository(repository: str, options: Options, url: str, revision: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError, std.Malformed } {
+priv fn build_repository(repository: str, options: Options, url: str, revision: str, infer_name: bool) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError, std.Malformed } {
     let lock = std.sys.Fs.lock_path(std.path.join(repository, "lock"))?
     defer std.sys.Fs.Lock.release(move lock)
     let hooks = std.path.join(repository, "hooks")
@@ -50,6 +52,20 @@ priv fn build_repository(repository: str, options: Options, url: str, revision: 
     if !std.sys.Fs.exists(std.path.join(directory, "package.blood"))? && !std.sys.Fs.exists(std.path.join(directory, "workspace.blood"))? {
         refuse("no package.blood or workspace.blood at selected path; use --path for a nested package")?
     }
+    let name = if infer_name { package_install_name(directory)? } else { "" }
+    let project = project_directory(checkout, directory)?
+    let lockfile = std.path.join(project, "package.lock")
+    let committed_lock = ""
+    if options.locked {
+        // A previous unlocked build may have generated a lock in this cached checkout.
+        // Read Git's object, not that mutable file, to require a genuinely committed lock.
+        let relative = std.path.relative(checkout, lockfile)
+        committed_lock = git(["--git-dir", std.path.join(repository, "mirror.git"), "show", "$commit:$relative"], "", env, hooks)?
+        if std.sys.Fs.exists(lockfile)? && std.sys.Fs.stat(lockfile)?.kind != .File {
+            refuse("--locked requires a regular package.lock")?
+        }
+        std.sys.write_text(lockfile, committed_lock)?
+    }
     let blood = options.blood.clone()
     if blood.is_empty() { blood = std.sys.Env.var_non_empty("BLDX_BLOOD") ?? "blood" }
     if blood.contains("/") || blood.contains("\\") { blood = std.sys.Fs.resolve(blood)? }
@@ -64,6 +80,7 @@ priv fn build_repository(repository: str, options: Options, url: str, revision: 
         .None => "unknown",
     }
     let identity: Vec<str> = ["bldx-cache-v1", commit.clone(), options.path.clone(), options.entry.clone(), version.trim(), pin.clone(), blood.clone(), "${std.os.target()}", architecture, if options.dev { "dev" } else { "release" }]
+    identity.push(if options.locked { "locked" } else { "unlocked" })
     for key in ["BLOOD_CC", "BLOOD_CPU", "BLOOD_STD_STORE", "BLOOD_TOOLCHAIN_REPO", "BLOOD_RELEASE_REPO", "BLOOD_PKG_OFFICIAL_REPO", "CC", "CFLAGS", "LDFLAGS"] {
         identity.push(key.clone())
         identity.push(std.sys.Env.var(key) ?? "")
@@ -76,7 +93,6 @@ priv fn build_repository(repository: str, options: Options, url: str, revision: 
         let temporary = "$executable.pending"
         // A killed previous build can leave only this unpublished artifact, never a cache hit.
         if std.sys.Fs.exists(temporary)? { std.sys.Fs.remove(temporary)? }
-        let project = project_directory(checkout, directory)?
         if !std.sys.Fs.exists(std.path.join(project, "package.lock"))? {
             let args: Vec<str> = ["pkg", "lock"]
             if options.offline { args.push("--offline") }
@@ -87,18 +103,24 @@ priv fn build_repository(repository: str, options: Options, url: str, revision: 
         if options.offline { fetch_args.push("--offline") }
         let output = command(blood, fetch_args, directory, env)?
         if !output.is_empty() { std.sys.Stdio.eprintln(output.trim()) }
+        if options.locked && std.sys.Fs.read_text(lockfile)? != committed_lock {
+            refuse("--locked: dependency fetch changed the committed package.lock")?
+        }
         let args: Vec<str> = ["build"]
         if !options.entry.is_empty() { args.push(options.entry.clone()) }
         args.push(if options.dev { "--dev" } else { "--release" })
         // --frozen also works on older compilers that predate `blood build --offline`.
-        if options.offline { args.push("--frozen") }
+        if options.offline || options.locked { args.push("--frozen") }
         args.push("-o")
         args.push(temporary.clone())
         let output = command(blood, args, directory, env)?
         if !output.is_empty() { std.sys.Stdio.eprintln(output.trim()) }
+        if options.locked && std.sys.Fs.read_text(lockfile)? != committed_lock {
+            refuse("--locked: build changed the committed package.lock")?
+        }
         std.sys.Fs.rename(temporary, executable)?
     }
-    executable
+    (executable, commit, name)
 }
 
 pub fn cache_root(options: Options) -> str needs { std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {

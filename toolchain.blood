@@ -27,14 +27,19 @@ pub fn project_directory(root: str, selected: str) -> str needs { std.sys.Fs } f
     }
 }
 
-/// Reads only the top-level literal toolchain field, not a second manifest evaluator.
-/// Uses std.json's string lexer/decoder; Blood still validates the entire manifest at build time.
 pub fn manifest_toolchain(text: str) -> str fails { Error } {
+    let .Some(pin) = manifest_string(text, "toolchain")? else { return "" }
+    validate_toolchain(pin)?
+    pin
+}
+
+/// Reads a top-level literal string, not a second manifest evaluator.
+/// Uses std.json's string lexer/decoder; Blood still validates the entire manifest at build time.
+pub fn manifest_string(text: str, field: str) -> Option<str> fails { Error } {
     let bytes = std.bytes.of_str(text)
     let at: u64 = 0
     let depth: u64 = 0
-    let pin = ""
-    let seen = false
+    let value: Option<str> = .None
     while at < text.len() {
         skip_trivia(text, mut at)
         if at == text.len() { break }
@@ -51,28 +56,25 @@ pub fn manifest_toolchain(text: str) -> str fails { Error } {
         } else if identifier_byte(c) {
             let start = at
             while at < text.len() && identifier_byte(text.byte(at)) { at += 1 }
-            if depth == 1 && text[start..at] == "toolchain" {
-                if seen { refuse("duplicate toolchain field")? }
-                seen = true
+            if depth == 1 && text[start..at] == field {
+                if value.is_some() { refuse("duplicate $field field")? }
                 skip_trivia(text, mut at)
-                if at == text.len() || text.byte(at) != 58 { refuse("expected ':' after toolchain")? }
+                if at == text.len() || text.byte(at) != 58 { refuse("expected ':' after $field")? }
                 at += 1
                 skip_trivia(text, mut at)
                 let value_start = at
-                if std.json.lex(bytes, mut at) != .Str { refuse("toolchain must be a quoted X.Y.Z version")? }
-                pin = std.json.decode<str>(text[value_start..at]) catch {
+                if std.json.lex(bytes, mut at) != .Str { refuse("$field must be a quoted string")? }
+                value = .Some(std.json.decode<str>(text[value_start..at]) catch {
                     std.json.Bad { .. } => {
-                        refuse("invalid toolchain string")?
-                        ""
+                        fail Error { message: "invalid $field string" }
                     },
-                }
-                validate_toolchain(pin)?
+                })
             }
         } else {
             at += 1
         }
     }
-    pin
+    value
 }
 
 priv fn identifier_byte(c: u8) -> bool {

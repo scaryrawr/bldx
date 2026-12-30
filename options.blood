@@ -2,7 +2,7 @@ namespace bldx
 
 /// Fetch, build and execute a Blood project from Git. Runs trusted code, not a sandbox.
 @derive(cli.Command)
-@cli.Command(after_help: "Example: bldx git:github.com/scaryrawr/media-mcp\nPin: bldx --path apps/server git:github.com/owner/repo#v1.0 --help\nCache: bldx cache info | clear | prune [--max-gb 5] [--dry-run]\nAll options must precede the repo. Later words are passed verbatim to the program.\nCached refs stay fixed until --refresh. Toolchain pins are honored by Blood.")
+@cli.Command(after_help: "Example: bldx git:github.com/scaryrawr/media-mcp\nPin: bldx --path apps/server git:github.com/owner/repo#v1.0 --help\nInstall: bldx install [--locked] REPO (name defaults to the selected package's name)\nUpdate: bldx update [NAME] (omit NAME to update all installed tools)\nCache: bldx cache info | clear | prune [--max-gb 5] [--dry-run]\nAll options must precede the repo. Later words are passed verbatim to the program.\nCached refs stay fixed until --refresh. Toolchain pins are honored by Blood.")
 pub struct Options {
     @cli.Command(default: "", help: "Repository-relative package directory")
     path: str,
@@ -26,6 +26,12 @@ pub struct Options {
     cache_max_gb: str,
     @cli.Command(default: "", help: "Blood launcher executable (also BLDX_BLOOD)")
     blood: str,
+    @cli.Command(default: "", help: "Override the installed executable name (default: selected package's name)")
+    name: str,
+    @cli.Command(default: "", help: "Managed install root (default ~/.bldx; also BLDX_INSTALL_ROOT)")
+    install_root: str,
+    @cli.Command(help: "Require the committed package.lock; do not resolve dependency changes")
+    locked: bool,
     @cli.Command(positional: true, trailing_var_arg: true, help: "REPO followed by program arguments")
     words: Vec<str>,
 }

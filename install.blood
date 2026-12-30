@@ -1,0 +1,240 @@
+namespace bldx
+
+/// Install or update trusted Blood executables in a managed bin directory. Not a sandbox.
+@derive(cli.Command)
+@cli.Command(after_help: "Install: bldx install [--locked] REPO\nRename: bldx install --name other-tool REPO\nUpdate one: bldx update tool\nUpdate all: bldx update\nThe command name defaults to the selected package's name in package.blood.\nOptions must precede REPO or NAME; program arguments are not accepted.\nUpdates restore source/build selection and lock policy from the install receipt.\nSources are refreshed unless --offline. Add the managed root's bin/ to PATH.")
+pub struct InstallOptions {
+    @cli.Command(default: "", help: "Install: override the command name (default: selected package's name)")
+    name: str,
+    @cli.Command(default: "", help: "Managed root (default ~/.bldx; also BLDX_INSTALL_ROOT)")
+    install_root: str,
+    @cli.Command(help: "Require the committed package.lock, unchanged; retained for future updates")
+    locked: bool,
+    @cli.Command(default: "", help: "Install: repository-relative package directory")
+    path: str,
+    @cli.Command(default: "", help: "Install: fully qualified binary entry")
+    entry: str,
+    @cli.Command(long: "ref", default: "", help: "Install: Git branch, tag or commit (or use REPO#ref)")
+    revision: str,
+    @cli.Command(help: "Install: use Blood's development profile")
+    dev: bool,
+    @cli.Command(help: "Use cached sources; do not download compilers or dependencies")
+    offline: bool,
+    @cli.Command(help: "Refuse automatic installation of a missing pinned compiler")
+    no_install: bool,
+    @cli.Command(help: "Rebuild even when an executable is cached")
+    rebuild: bool,
+    @cli.Command(default: "", help: "Build cache root (also BLDX_CACHE_DIR)")
+    cache_dir: str,
+    @cli.Command(default: "", help: "Build cache limit in decimal GB (also BLDX_CACHE_MAX_GB)")
+    cache_max_gb: str,
+    @cli.Command(default: "", help: "Blood launcher executable (also BLDX_BLOOD)")
+    blood: str,
+    @cli.Command(positional: true, trailing_var_arg: true, help: "REPO for install; NAME for update (omit NAME to update all)")
+    words: Vec<str>,
+}
+
+/// Kept alongside each copied executable, published together via one atomic symlink rename.
+@derive(std.Json)
+pub struct InstallReceipt {
+    schema: u64 = 1,
+    name: str,
+    url: str,
+    revision: str,
+    path: str,
+    entry: str,
+    dev: bool,
+    locked: bool,
+    commit: str,
+}
+
+pub fn validate_install_name(name: str) fails { Error } {
+    if name.is_empty() || name.len() > 128 || name.starts_with(".") || name.starts_with("-") {
+        refuse("installed executable name must contain 1-128 ASCII letters, digits, dots, underscores or hyphens; start with a letter, digit or underscore")?
+    }
+    for c in name.chars() {
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 46) {
+            refuse("invalid installed executable name: $name")?
+        }
+    }
+}
+
+pub fn package_install_name(directory: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let manifest = std.path.join(directory, "package.blood")
+    if !std.sys.Fs.exists(manifest)? {
+        refuse("cannot infer a command name at a workspace root; select a package with --path or override the name with --name")?
+    }
+    let name = manifest_string(std.sys.Fs.read_text(manifest)?, "name")? ?? ""
+    validate_install_name(name)?
+    name
+}
+
+pub fn install_root(value: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let root = value.clone()
+    if root.is_empty() { root = std.sys.Env.var_non_empty("BLDX_INSTALL_ROOT") ?? "" }
+    if root.is_empty() {
+        let .Some(home) = std.sys.home_dir() else {
+            refuse("no home directory; set BLDX_INSTALL_ROOT")?
+            return ""
+        }
+        root = std.path.join(home, ".bldx")
+    }
+    private_dir(root)?
+    root = std.sys.Fs.resolve(root)?
+    private_dir(std.path.join(root, "bin"))?
+    private_dir(std.path.join(root, "packages"))?
+    root
+}
+
+/// Global build/cache controls can go before the command or before its positional argument.
+priv fn install_options(global: Options) -> Options fails { cli.Usage } {
+    let action = global.words[0].clone()
+    let args = cli.parse_versioned<InstallOptions>("bldx $action", "0.1.0", global.words.slice(1, global.words.len()))?
+    let selected = global.clone()
+    selected.words = args.words.clone()
+    if !args.path.is_empty() { selected.path = args.path.clone() }
+    if !args.entry.is_empty() { selected.entry = args.entry.clone() }
+    if !args.revision.is_empty() { selected.revision = args.revision.clone() }
+    if !args.blood.is_empty() { selected.blood = args.blood.clone() }
+    if !args.cache_dir.is_empty() { selected.cache_dir = args.cache_dir.clone() }
+    if !args.cache_max_gb.is_empty() { selected.cache_max_gb = args.cache_max_gb.clone() }
+    if !args.install_root.is_empty() { selected.install_root = args.install_root.clone() }
+    if !args.name.is_empty() { selected.name = args.name.clone() }
+    selected.locked = args.locked || global.locked
+    selected.offline = args.offline || global.offline
+    selected.no_install = args.no_install || global.no_install
+    selected.rebuild = args.rebuild || global.rebuild
+    selected.dev = args.dev || global.dev
+    selected
+}
+
+pub fn install_command(global: Options) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cli.Usage, Error, std.sys.IoError, std.Malformed } {
+    let action = global.words[0].clone()
+    let options = install_options(global)?
+    if options.refresh && options.offline { refuse("--refresh conflicts with --offline")? }
+    if action == "install" {
+        if !options.name.is_empty() { validate_install_name(options.name)? }
+        if options.words.len() != 1 { refuse("usage: bldx install [--name NAME] [--locked] REPO; only executables can be installed")? }
+    } else {
+        if options.words.len() > 1 || !options.name.is_empty() || !options.path.is_empty() || !options.entry.is_empty() || !options.revision.is_empty() || options.dev {
+            refuse("usage: bldx update [--locked] [NAME]; source and build selection are restored from the install receipt")?
+        }
+        if options.words.len() == 1 { validate_install_name(options.words[0])? }
+    }
+    let root = install_root(options.install_root)?
+    // Serialize receipt validation and publication, including same-name installs/updates.
+    let gate = std.sys.Fs.lock_path(std.path.join(root, "install"))?
+    defer std.sys.Fs.Lock.release(move gate)
+    if action == "install" {
+        let link = std.path.join(std.path.join(root, "bin"), options.name)
+        if !options.name.is_empty() && std.sys.Fs.exists(link)? { refuse("'${options.name}' already exists; use bldx update ${options.name} (unmanaged files are never overwritten)")? }
+        let selected = source(options.words[0], options.revision)?
+        let url = selected.url.clone()
+        if url.starts_with("/") || url.starts_with(".") { url = std.sys.Fs.resolve(url)? }
+        let build = options.clone()
+        build.words = [url.clone()]
+        build.revision = selected.revision.clone()
+        build.refresh = !build.offline
+        publish_install(root, build, url, selected.revision, false)?
+    } else {
+        let names: Vec<str> = []
+        if options.words.len() == 1 {
+            names.push(options.words[0].clone())
+        } else {
+            for entry in std.sys.Fs.list(std.path.join(root, "bin"))? { names.push(entry.name.clone()) }
+        }
+        if names.is_empty() { std.sys.Stdio.write_out("No globally installed tools.\n")? }
+        for name in names {
+            let receipt = installed_receipt(root, name)?
+            let build = options.clone()
+            build.name = name.clone()
+            build.words = [receipt.url.clone()]
+            build.revision = receipt.revision.clone()
+            build.path = receipt.path.clone()
+            build.entry = receipt.entry.clone()
+            build.dev = receipt.dev
+            build.locked = receipt.locked || options.locked
+            build.refresh = !build.offline
+            publish_install(root, build, receipt.url, receipt.revision, true)?
+        }
+    }
+}
+
+/// Refuse foreign files/links and corrupted receipts instead of adopting them as installations.
+pub fn installed_receipt(root: str, name: str) -> InstallReceipt needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    validate_install_name(name)?
+    let link = std.path.join(std.path.join(root, "bin"), name)
+    if !std.sys.Fs.exists(link)? { refuse("tool '$name' is not installed")? }
+    if std.sys.Fs.stat(link)?.kind != .Symlink { refuse("refusing unmanaged executable: $link")? }
+    let target = std.sys.Fs.read_link(link)?
+    let base = std.path.join(std.path.join(root, "packages"), name)
+    private_dir(base)?
+    let generation = std.path.parent(target) ?? ""
+    let prefix = "$base/"
+    if !target.starts_with(prefix) || !target.ends_with("/program") || (std.path.parent(generation) ?? "") != base {
+        refuse("refusing unmanaged executable link: $link")?
+    }
+    private_dir(generation)?
+    if std.sys.Fs.resolve(generation)? != generation { refuse("installed generation may not traverse symlinks")? }
+    let receipt_path = std.path.join(generation, "receipt.json")
+    if std.sys.Fs.stat(receipt_path)?.kind != .File || std.sys.Fs.stat(target)?.kind != .File {
+        refuse("invalid installed files for '$name'")?
+    }
+    let text = std.sys.Fs.read_text(receipt_path)?
+    let receipt = std.json.decode<InstallReceipt>(text) catch {
+        std.json.Bad { .. } => {
+            fail Error { message: "invalid install receipt for '$name'" }
+        },
+    }
+    if receipt.schema != 1 || receipt.name != name { refuse("invalid install receipt for '$name'")? }
+    receipt
+}
+
+priv fn publish_install(root: str, requested: Options, url: str, revision: str, replacing: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError, std.Malformed } {
+    let prepared = prepare(requested, requested.name.is_empty())?
+    let Prepared { executable, commit, name, lease } = move prepared
+    defer std.sys.Fs.close_quiet(move lease)
+    let options = requested.clone()
+    if options.name.is_empty() { options.name = name.clone() }
+    let link = std.path.join(std.path.join(root, "bin"), options.name)
+    if !replacing && std.sys.Fs.exists(link)? {
+        refuse("'${options.name}' already exists; use bldx update ${options.name} (unmanaged files are never overwritten)")?
+    }
+    let base = std.path.join(std.path.join(root, "packages"), options.name)
+    private_dir(base)?
+    let (pid, nonce) = std.sys.Fs.temp_seed(base)
+    let generation = std.path.join(base, "$pid-$nonce")
+    std.sys.Fs.create_dir_mode(generation, 448)?
+    let published = false
+    errdefer {
+        if !published {
+            std.sys.Fs.remove_tree(generation) catch {
+                std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("bldx: install cleanup: $path: $kind"),
+            }
+        }
+    }
+    let program = std.path.join(generation, "program")
+    // copy_file preserves executable permissions and does not follow symlinks.
+    let _ = std.sys.Fs.copy_file(executable, program)?
+    let receipt = InstallReceipt { name: options.name.clone(), url: url.clone(), revision: revision.clone(), path: options.path.clone(), entry: options.entry.clone(), dev: options.dev, locked: options.locked, commit: commit.clone() }
+    std.sys.write_text(std.path.join(generation, "receipt.json"), std.json.encode(receipt))?
+    let previous = ""
+    if replacing {
+        let _ = installed_receipt(root, options.name)?
+        previous = std.path.parent(std.sys.Fs.read_link(link)?) ?? ""
+    } else if std.sys.Fs.exists(link)? {
+        refuse("refusing to overwrite an executable created during installation: $link")?
+    }
+    let temporary = std.path.join(generation, "link")
+    std.sys.Fs.symlink(program, temporary)?
+    std.sys.Fs.rename(temporary, link)?
+    published = true
+    // POSIX keeps an already-running binary's inode alive after unlinking its old generation.
+    // Publication has succeeded, so cleanup errors must not roll back or remove the new binary.
+    if !previous.is_empty() {
+        std.sys.Fs.remove_tree(previous) catch {
+            std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("bldx: old install cleanup: $path: $kind"),
+        }
+    }
+    std.sys.Stdio.write_out("Installed ${options.name} ($commit) -> $link\nAdd ${std.path.join(root, "bin")} to PATH.\n")?
+}
