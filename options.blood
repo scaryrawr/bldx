@@ -1,0 +1,96 @@
+namespace bldx
+
+/// Fetch, build and execute a Blood project from Git. Runs trusted code, not a sandbox.
+@derive(cli.Command)
+@cli.Command(after_help: "Example: bldx git:github.com/scaryrawr/media-mcp\nPin: bldx --path apps/server git:github.com/owner/repo#v1.0 --help\nCache: bldx cache info | clear | prune [--max-gb 5] [--dry-run]\nAll options must precede the repo. Later words are passed verbatim to the program.\nCached refs stay fixed until --refresh. Toolchain pins are honored by Blood.")
+pub struct Options {
+    @cli.Command(default: "", help: "Repository-relative package directory")
+    path: str,
+    @cli.Command(default: "", help: "Fully qualified binary entry, e.g. server.main")
+    entry: str,
+    @cli.Command(long: "ref", default: "", help: "Git branch, tag or commit (or use repo#ref)")
+    revision: str,
+    @cli.Command(help: "Fetch the requested ref again", conflicts: "offline")
+    refresh: bool,
+    @cli.Command(help: "Do not fetch or download compilers/dependencies")
+    offline: bool,
+    @cli.Command(help: "Rebuild even when an executable is cached")
+    rebuild: bool,
+    @cli.Command(help: "Refuse automatic installation of a missing pinned compiler")
+    no_install: bool,
+    @cli.Command(help: "Build with Blood's development profile")
+    dev: bool,
+    @cli.Command(default: "", help: "Cache root (also BLDX_CACHE_DIR)")
+    cache_dir: str,
+    @cli.Command(default: "", help: "Automatic cache limit in decimal GB (default 5; BLDX_CACHE_MAX_GB)")
+    cache_max_gb: str,
+    @cli.Command(default: "", help: "Blood launcher executable (also BLDX_BLOOD)")
+    blood: str,
+    @cli.Command(positional: true, trailing_var_arg: true, help: "REPO followed by program arguments")
+    words: Vec<str>,
+}
+
+pub struct Source {
+    url: str,
+    revision: str,
+}
+
+pub fn source(spec: str, revision: str) -> Source fails { Error } {
+    let parts = spec.split("#")
+    if parts.len() > 2 { refuse("repo may contain only one #ref")? }
+    let selected = revision.clone()
+    if parts.len() == 2 {
+        if !selected.is_empty() { refuse("use either --ref or #ref, not both")? }
+        selected = parts[1].clone()
+        if selected.is_empty() { refuse("empty Git ref")? }
+    }
+    if !selected.is_empty() { validate_ref(selected)? }
+    let url = parts[0].clone()
+    if url.starts_with("github:") {
+        let repo = url[7..url.len()].clone()
+        let segments = repo.split("/")
+        if segments.len() != 2 || segments[0].is_empty() || segments[1].is_empty() {
+            refuse("github: requires owner/repo")?
+        }
+        url = "https://github.com/$repo"
+    } else if url.starts_with("git:") && !url.starts_with("git://") {
+        url = url[4..url.len()].clone()
+        if !url.contains("://") && !url.starts_with("git@") && !url.starts_with("/") && !url.starts_with(".") {
+            url = "https://$url"
+        }
+    }
+    if url.is_empty() || url.starts_with("-") || has_control(url) {
+        refuse("invalid Git repository")?
+    }
+    if !(url.starts_with("https://") || url.starts_with("ssh://") || url.starts_with("git@") || url.starts_with("file://") || url.starts_with("/") || url.starts_with("./") || url.starts_with("../") || url == "." || url == "..") {
+        refuse("use git:host/owner/repo, github:owner/repo, HTTPS, SSH, or an explicit local Git path")?
+    }
+    Source { url, revision: selected }
+}
+
+priv fn has_control(text: str) -> bool {
+    for c in text.chars() {
+        if c < 32 || c == 127 { return true }
+    }
+    false
+}
+
+pub fn validate_ref(text: str) fails { Error } {
+    if text.starts_with("-") || has_control(text) || text.contains(" ") || text.contains("..") || text.contains("@{") {
+        refuse("invalid Git ref: $text")?
+    }
+    for forbidden in [":", "\\", "~", "^", "?", "*", "["] {
+        if text.contains(forbidden) { refuse("invalid Git ref: $text")? }
+    }
+}
+
+pub fn validate_path(path: str) fails { Error } {
+    if path.starts_with("/") || path.contains("\\") || path.contains(":") || has_control(path) {
+        refuse("--path must stay inside the repository")?
+    }
+    for segment in path.split("/") {
+        if segment == ".." || segment == ".git" {
+            refuse("--path must stay inside the repository and outside .git")?
+        }
+    }
+}

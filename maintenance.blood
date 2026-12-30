@@ -1,0 +1,211 @@
+namespace bldx
+
+pub const REPOSITORY_MARKER: str = "bldx-repository-v1\n"
+
+@derive(cli.Command)
+@cli.Command(after_help: "Only bldx-owned repositories are removed. Building/running repositories are skipped.\nAutomatic pruning defaults to 5 GB; set BLDX_CACHE_MAX_GB to change it.\nBlood's shared dependency caches and installed toolchains are never cleared.")
+pub struct CacheOptions {
+    @cli.Command(positional: true, default: "info", help: "info, clear, or prune")
+    action: str,
+    @cli.Command(default: "", help: "Cache root (also BLDX_CACHE_DIR)")
+    cache_dir: str,
+    @cli.Command(default: "", help: "Target size in decimal GB (default 5; BLDX_CACHE_MAX_GB)")
+    max_gb: str,
+    @cli.Command(help: "Preview cleanup without removing repositories")
+    dry_run: bool,
+}
+
+pub struct CacheEntry {
+    name: str,
+    bytes: u64,
+    last_used: i64,
+}
+
+pub struct CacheInventory {
+    entries: Vec<CacheEntry>,
+    bytes: u64,
+    unmanaged: u64,
+}
+
+@derive(Copy)
+pub struct PruneResult {
+    before: u64,
+    remaining: u64,
+    removed: u64,
+    busy: u64,
+    unmanaged: u64,
+}
+
+pub fn automatic_prune(root: str, limit: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    try { let _ = prune_cache(root, limit, false, false)? } catch {
+        Error { message } => std.sys.Stdio.eprintln("bldx: automatic cache cleanup: $message"),
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("bldx: automatic cache cleanup: $path: $kind"),
+        std.Malformed { .. } => std.sys.Stdio.eprintln("bldx: automatic cache cleanup: invalid cache metadata"),
+    }
+}
+
+pub fn cache_limit(value: str) -> u64 needs { std.sys.Env } fails { Error } {
+    let text = if value.is_empty() { std.sys.Env.var_non_empty("BLDX_CACHE_MAX_GB") ?? "5" } else { value.clone() }
+    let gb = std.num.parse_f64(text) catch {
+        std.Malformed { .. } => {
+            refuse("cache size must be a nonnegative number of GB")?
+            0.0
+        },
+    }
+    // This also rejects NaN, infinity and values that would overflow a byte count.
+    if !(gb >= 0.0 && gb <= 1000000000.0) { refuse("cache size must be between 0 and 1000000000 GB")? }
+    (gb * 1000000000.0).to_u64()
+}
+
+pub fn cache_command(options: Options) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { cli.Usage, Error, std.sys.IoError, std.Malformed } {
+    let args = cli.parse_versioned<CacheOptions>("bldx cache", "0.1.0", options.words.slice(1, options.words.len()))?
+    if args.action != "info" && args.action != "clear" && args.action != "prune" {
+        refuse("unknown cache command '${args.action}'; use info, clear, or prune")?
+    }
+    let selected = options.clone()
+    if !args.cache_dir.is_empty() { selected.cache_dir = args.cache_dir.clone() }
+    let root = cache_root(selected)?
+    let limit = cache_limit(if args.max_gb.is_empty() { options.cache_max_gb.clone() } else { args.max_gb.clone() })?
+    if args.action == "info" {
+        let gate = std.sys.Fs.lock_path(std.path.join(root, "maintenance"))?
+        defer std.sys.Fs.Lock.release(move gate)
+        let inventory = inventory(root)?
+        std.sys.Stdio.write_out("Cache: $root\nRepositories: ${inventory.entries.len()}\nManaged size: ${inventory.bytes} bytes\nLimit: $limit bytes\nUnmanaged entries: ${inventory.unmanaged} (not counted or removed)\n")?
+    } else {
+        let result = prune_cache(root, if args.action == "clear" { 0 } else { limit }, args.dry_run, true)?
+        let verb = if args.dry_run { "Would remove" } else { "Removed" }
+        let remaining_label = if args.dry_run { "Projected remaining" } else { "Remaining" }
+        std.sys.Stdio.write_out("$verb ${result.removed} repositories (${result.before - result.remaining} bytes)\n$remaining_label: ${result.remaining} bytes\nSkipped active: ${result.busy}\nUnmanaged entries: ${result.unmanaged} (not counted or removed)\n")?
+    }
+}
+
+/// The global gate closes the race between opening a lease and removing its directory/inode.
+/// It is released before waiting for a build lock; independent repositories build concurrently.
+pub fn repository_lease(root: str, repository: str) -> std.os.Fd needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let gate = std.sys.Fs.lock_path(std.path.join(root, "maintenance"))?
+    defer std.sys.Fs.Lock.release(move gate)
+    private_dir(repository)?
+    let lease = open_lease(repository)?
+    errdefer std.sys.Fs.close_quiet(move lease)
+    std.sys.Fs.lock(lease, .Shared)?
+    let marker = std.path.join(repository, "bldx-owned")
+    if std.sys.Fs.exists(marker)? {
+        if !owned_repository(repository)? { refuse("invalid bldx repository marker: $repository")? }
+    } else {
+        // Adopt legacy bldx layouts only when the caller actually executes this repository.
+        // Never bless arbitrary user data merely because its directory looks like a hash.
+        for entry in std.sys.Fs.list(repository)? {
+            if !legacy_cache_child(entry.name) { refuse("refusing to adopt an unknown cache directory: $repository")? }
+        }
+        std.sys.write_text(marker, REPOSITORY_MARKER)?
+    }
+    lease
+}
+
+priv fn legacy_cache_child(name: str) -> bool {
+    for known in ["active.lock", ".lock.lock", "hooks", "refs", "mirror.git", "checkouts", "builds", "mirror.pending", "checkout.pending", "last-used"] {
+        if name == known { return true }
+    }
+    false
+}
+
+priv fn open_lease(repository: str, create: bool = true) -> std.os.Fd needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(std.path.join(repository, "active.lock"), if create { .ReadWriteCreateNoFollow } else { .ReadWriteNoFollow })?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?.kind != .File { refuse("cache lease must be a regular file")? }
+    fd
+}
+
+pub fn owned_repository(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let marker = std.path.join(path, "bldx-owned")
+    if !std.sys.Fs.exists(marker)? { return false }
+    if std.sys.Fs.stat(marker)?.kind != .File { return false }
+    std.sys.Fs.read_text(marker)? == REPOSITORY_MARKER
+}
+
+pub fn repository_name(name: str) -> bool {
+    if name.len() != 64 { return false }
+    for c in name.chars() {
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+    }
+    true
+}
+
+/// Logical bytes, not filesystem allocation blocks. lstat means symlinks are never traversed.
+pub fn tree_bytes(root: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: Vec<str> = [root.clone()]
+    let total: u64 = 0
+    while !paths.is_empty() {
+        let path = paths.pop() catch { NotFound { .. } => break }
+        let stat = try { std.sys.Fs.stat(path)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            e => fail e,
+        }
+        if stat.kind == .Dir {
+            let entries = try { std.sys.Fs.list(path)? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                e => fail e,
+            }
+            for entry in entries { paths.push(std.path.join(path, entry.name)) }
+        } else {
+            total = std.u64.saturating_add(total, stat.len)
+        }
+    }
+    total
+}
+
+pub fn inventory(root: str) -> CacheInventory needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let entries: Vec<CacheEntry> = []
+    let total: u64 = 0
+    let unmanaged: u64 = 0
+    for entry in std.sys.Fs.list(root)? {
+        if entry.name == ".maintenance.lock" { continue }
+        let path = std.path.join(root, entry.name)
+        if entry.kind != .Dir || !repository_name(entry.name) || !owned_repository(path)? {
+            unmanaged += 1
+            continue
+        }
+        let bytes = tree_bytes(path)?
+        let used = std.path.join(path, "last-used")
+        let last_used = if std.sys.Fs.exists(used)? { std.sys.Fs.stat(used)?.modified.ns } else { 0 }
+        entries.push(CacheEntry { name: entry.name.clone(), bytes, last_used })
+        total = std.u64.saturating_add(total, bytes)
+    }
+    entries.sort_by { a, b =>
+        if a.last_used < b.last_used { .Less }
+        else if a.last_used > b.last_used { .Greater }
+        else { std.text.cmp(a.name, b.name) }
+    }
+    CacheInventory { entries, bytes: total, unmanaged }
+}
+
+priv fn prune_cache(root: str, limit: u64, dry_run: bool, verbose: bool) -> PruneResult needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError, std.Malformed } {
+    let gate = std.sys.Fs.lock_path(std.path.join(root, "maintenance"))?
+    defer std.sys.Fs.Lock.release(move gate)
+    let inventory = inventory(root)?
+    let remaining = inventory.bytes
+    let removed: u64 = 0
+    let busy: u64 = 0
+    for entry in inventory.entries {
+        if remaining <= limit { break }
+        let path = std.path.join(root, entry.name)
+        let lease = open_lease(path, false)?
+        defer std.sys.Fs.close_quiet(move lease)
+        let available = try {
+            std.sys.Fs.lock(lease, .ExclusiveNonBlocking)?
+            true
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => false,
+            e => fail e,
+        }
+        if !available { busy += 1; continue }
+        if verbose { std.sys.Stdio.write_out("${if dry_run { "Would remove" } else { "Remove" }} ${entry.name} (${entry.bytes} bytes)\n")? }
+        if !dry_run { std.sys.Fs.remove_tree(path)? }
+        remaining -= entry.bytes
+        removed += 1
+    }
+    if remaining > limit && !verbose {
+        std.sys.Stdio.eprintln("bldx: cache exceeds its $limit byte limit; active repositories were kept")
+    }
+    PruneResult { before: inventory.bytes, remaining, removed, busy, unmanaged: inventory.unmanaged }
+}

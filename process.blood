@@ -1,0 +1,44 @@
+namespace bldx
+
+/// Captures setup output so no Git/compiler message can corrupt a stdio protocol.
+pub fn command(program: str, args: Vec<str>, cwd: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env.clone())
+    let output = std.sys.Process.run_status(cmd)?
+    if !output.stderr.is_empty() { std.sys.Stdio.eprintln(output.stderr.trim()) }
+    if output.status != .Code(0) {
+        if !output.stdout.is_empty() { std.sys.Stdio.eprintln(output.stdout.trim()) }
+        refuse("$program failed (${output.status})")?
+    }
+    output.stdout
+}
+
+pub fn git(args: Vec<str>, cwd: str, env: Vec<str>, hooks: str) -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    let words: Vec<str> = ["-c", "core.hooksPath=$hooks", "-c", "protocol.ext.allow=never", "-c", "gc.auto=0"]
+    for arg in args { words.push(arg.clone()) }
+    command("git", words, cwd, env)?
+}
+
+pub fn setup_env(options: Options, toolchain: str = "") -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        // Never let a caller's Git checkout or compiler override redirect repository operations.
+        if !key.starts_with("GIT_") && key != "BLOOD_TOOLCHAIN" && key != "BLOOD_TOOLCHAIN_AUTO" && key != "BLOOD_OFFLINE" {
+            entries.push("$key=$value")
+        } else if key == "GIT_SSH_COMMAND" || key == "GIT_SSH" || key == "GIT_ASKPASS" || key == "GIT_CONFIG_GLOBAL" || key == "GIT_CONFIG_NOSYSTEM" {
+            entries.push("$key=$value")
+        }
+    }
+    entries.push(if options.no_install || options.offline { "BLOOD_TOOLCHAIN_AUTO=0" } else { "BLOOD_TOOLCHAIN_AUTO=1" })
+    if !toolchain.is_empty() { entries.push("BLOOD_TOOLCHAIN=$toolchain") }
+    if options.offline { entries.push("BLOOD_OFFLINE=1") }
+    // Setup never consumes an MCP client's stdin for a credential prompt.
+    entries.push("GIT_TERMINAL_PROMPT=0")
+    entries
+}
+
+pub fn digest(words: Vec<str>) -> str {
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str(std.json.encode(words))))
+}

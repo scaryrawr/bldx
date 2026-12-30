@@ -1,0 +1,104 @@
+namespace bldx
+
+/// A workspace pin takes precedence over member manifests. Never search outside the checkout.
+pub fn toolchain_pin(root: str, selected: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let directory = selected.clone()
+    let package_pin = ""
+    loop {
+        let workspace = std.path.join(directory, "workspace.blood")
+        if std.sys.Fs.exists(workspace)? {
+            return manifest_toolchain(std.sys.Fs.read_text(workspace)?)?
+        }
+        let package = std.path.join(directory, "package.blood")
+        if package_pin.is_empty() && std.sys.Fs.exists(package)? {
+            package_pin = manifest_toolchain(std.sys.Fs.read_text(package)?)?
+        }
+        if directory == root { return package_pin }
+        directory = std.path.parent(directory) ?? root.clone()
+    }
+}
+
+pub fn project_directory(root: str, selected: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let directory = selected.clone()
+    loop {
+        if std.sys.Fs.exists(std.path.join(directory, "workspace.blood"))? { return directory }
+        if directory == root { return selected.clone() }
+        directory = std.path.parent(directory) ?? root.clone()
+    }
+}
+
+/// Reads only the top-level literal toolchain field, not a second manifest evaluator.
+/// Uses std.json's string lexer/decoder; Blood still validates the entire manifest at build time.
+pub fn manifest_toolchain(text: str) -> str fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    let depth: u64 = 0
+    let pin = ""
+    let seen = false
+    while at < text.len() {
+        skip_trivia(text, mut at)
+        if at == text.len() { break }
+        let c = text.byte(at)
+        if c == 34 {
+            if std.json.lex(bytes, mut at) != .Str { refuse("invalid string in Blood manifest")? }
+        } else if c == 123 || c == 91 {
+            depth += 1
+            at += 1
+        } else if c == 125 || c == 93 {
+            if depth == 0 { refuse("unbalanced Blood manifest")? }
+            depth -= 1
+            at += 1
+        } else if identifier_byte(c) {
+            let start = at
+            while at < text.len() && identifier_byte(text.byte(at)) { at += 1 }
+            if depth == 1 && text[start..at] == "toolchain" {
+                if seen { refuse("duplicate toolchain field")? }
+                seen = true
+                skip_trivia(text, mut at)
+                if at == text.len() || text.byte(at) != 58 { refuse("expected ':' after toolchain")? }
+                at += 1
+                skip_trivia(text, mut at)
+                let value_start = at
+                if std.json.lex(bytes, mut at) != .Str { refuse("toolchain must be a quoted X.Y.Z version")? }
+                pin = std.json.decode<str>(text[value_start..at]) catch {
+                    std.json.Bad { .. } => {
+                        refuse("invalid toolchain string")?
+                        ""
+                    },
+                }
+                validate_toolchain(pin)?
+            }
+        } else {
+            at += 1
+        }
+    }
+    pin
+}
+
+priv fn identifier_byte(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+priv fn skip_trivia(text: str, mut at: u64) {
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            at += 1
+        } else if c == 47 && at + 1 < text.len() && text.byte(at + 1) == 47 {
+            while at < text.len() && text.byte(at) != 10 { at += 1 }
+        } else {
+            return
+        }
+    }
+}
+
+priv fn validate_toolchain(version: str) fails { Error } {
+    let parts = version.split(".")
+    if parts.len() != 3 { refuse("toolchain must be an X.Y.Z version")? }
+    for part in parts {
+        if part.is_empty() { refuse("toolchain must be an X.Y.Z version")? }
+        for c in part.chars() {
+            if c < 48 || c > 57 { refuse("toolchain must be an X.Y.Z version")? }
+        }
+    }
+}

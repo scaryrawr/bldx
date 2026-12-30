@@ -1,0 +1,178 @@
+namespace bldx
+
+pub linear struct Prepared {
+    executable: str,
+    lease: std.os.Fd,
+}
+
+pub fn prepare(options: Options) -> Prepared needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError, std.Malformed } {
+    if options.words.is_empty() {
+        refuse("expected a Git repository; see bldx --help")?
+    }
+    validate_path(options.path)?
+    if options.entry.starts_with("-") || options.entry.contains("/") || options.entry.contains("\\") {
+        refuse("--entry must be a fully qualified Blood symbol")?
+    }
+    let selected = source(options.words[0], options.revision)?
+    let url = selected.url.clone()
+    if url.starts_with("/") || url.starts_with(".") { url = std.sys.Fs.resolve(url)? }
+    let root = cache_root(options)?
+    let limit = cache_limit(options.cache_max_gb)?
+    // Reclaim idle oversized repositories before pinning this launch. Otherwise a single
+    // frequently used repository could accumulate old artifacts forever behind its own lease.
+    automatic_prune(root, limit)
+    let repository = std.path.join(root, digest([url.clone()]))
+    let lease = repository_lease(root, repository)?
+    errdefer {
+        std.sys.Fs.close_quiet(move lease)
+        automatic_prune(root, limit)
+    }
+    let executable = build_repository(repository, options, url, selected.revision)?
+    std.sys.write_text(std.path.join(repository, "last-used"), "")?
+    // The current repository is already leased, so automatic pruning cannot evict this launch.
+    automatic_prune(root, limit)
+    Prepared { executable, lease: move lease }
+}
+
+priv fn build_repository(repository: str, options: Options, url: str, revision: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError, std.Malformed } {
+    let lock = std.sys.Fs.lock_path(std.path.join(repository, "lock"))?
+    defer std.sys.Fs.Lock.release(move lock)
+    let hooks = std.path.join(repository, "hooks")
+    private_dir(hooks)?
+    let env = setup_env(options)
+    let commit = resolve_commit(repository, url, revision, options, env, hooks)?
+    let checkout = checkout_commit(repository, commit, env, hooks)?
+    let directory = std.sys.Fs.resolve(std.path.join(checkout, options.path))?
+    let boundary = "$checkout/"
+    if directory != checkout && !directory.starts_with(boundary) {
+        refuse("--path resolves outside the repository")?
+    }
+    if !std.sys.Fs.exists(std.path.join(directory, "package.blood"))? && !std.sys.Fs.exists(std.path.join(directory, "workspace.blood"))? {
+        refuse("no package.blood or workspace.blood at selected path; use --path for a nested package")?
+    }
+    let blood = options.blood.clone()
+    if blood.is_empty() { blood = std.sys.Env.var_non_empty("BLDX_BLOOD") ?? "blood" }
+    if blood.contains("/") || blood.contains("\\") { blood = std.sys.Fs.resolve(blood)? }
+    let pin = toolchain_pin(checkout, directory)?
+    // Executing a repo includes using its declared compiler, even for an older pin.
+    // The explicit override also makes --version report the selected compiler for the cache key.
+    let env = setup_env(options, pin)
+    let version = command(blood, ["--version"], directory, env)?
+    let architecture = match std.os.uname_arch() {
+        .Some(.X86_64) => "x86_64",
+        .Some(.Aarch64) => "arm64",
+        .None => "unknown",
+    }
+    let identity: Vec<str> = ["bldx-cache-v1", commit.clone(), options.path.clone(), options.entry.clone(), version.trim(), pin.clone(), blood.clone(), "${std.os.target()}", architecture, if options.dev { "dev" } else { "release" }]
+    for key in ["BLOOD_CC", "BLOOD_CPU", "BLOOD_STD_STORE", "BLOOD_TOOLCHAIN_REPO", "BLOOD_RELEASE_REPO", "BLOOD_PKG_OFFICIAL_REPO", "CC", "CFLAGS", "LDFLAGS"] {
+        identity.push(key.clone())
+        identity.push(std.sys.Env.var(key) ?? "")
+    }
+    let builds = std.path.join(repository, "builds")
+    private_dir(builds)?
+    let executable = std.path.join(builds, digest(identity))
+    if options.rebuild || !std.sys.Fs.exists(executable)? {
+        std.sys.Stdio.eprintln("bldx: building $commit (toolchain pin: ${if pin.is_empty() { "none" } else { pin.clone() }}; launcher: ${version.trim()})")
+        let temporary = "$executable.pending"
+        // A killed previous build can leave only this unpublished artifact, never a cache hit.
+        if std.sys.Fs.exists(temporary)? { std.sys.Fs.remove(temporary)? }
+        let project = project_directory(checkout, directory)?
+        if !std.sys.Fs.exists(std.path.join(project, "package.lock"))? {
+            let args: Vec<str> = ["pkg", "lock"]
+            if options.offline { args.push("--offline") }
+            let output = command(blood, args, directory, env)?
+            if !output.is_empty() { std.sys.Stdio.eprintln(output.trim()) }
+        }
+        let fetch_args: Vec<str> = ["pkg", "fetch"]
+        if options.offline { fetch_args.push("--offline") }
+        let output = command(blood, fetch_args, directory, env)?
+        if !output.is_empty() { std.sys.Stdio.eprintln(output.trim()) }
+        let args: Vec<str> = ["build"]
+        if !options.entry.is_empty() { args.push(options.entry.clone()) }
+        args.push(if options.dev { "--dev" } else { "--release" })
+        // --frozen also works on older compilers that predate `blood build --offline`.
+        if options.offline { args.push("--frozen") }
+        args.push("-o")
+        args.push(temporary.clone())
+        let output = command(blood, args, directory, env)?
+        if !output.is_empty() { std.sys.Stdio.eprintln(output.trim()) }
+        std.sys.Fs.rename(temporary, executable)?
+    }
+    executable
+}
+
+pub fn cache_root(options: Options) -> str needs { std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let root = options.cache_dir.clone()
+    if root.is_empty() { root = std.sys.Env.var_non_empty("BLDX_CACHE_DIR") ?? "" }
+    if root.is_empty() {
+        let .Some(base) = std.sys.cache_dir() else {
+            refuse("no user cache directory; set BLDX_CACHE_DIR")?
+            return ""
+        }
+        root = std.path.join(base, "bldx")
+    }
+    private_dir(root)?
+    root = std.sys.Fs.resolve(root)?
+    let versioned = std.path.join(root, "v1")
+    private_dir(versioned)?
+    versioned
+}
+
+pub fn private_dir(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let stat = if std.sys.Fs.exists(path)? {
+        std.sys.Fs.stat(path)?
+    } else {
+        let parent = std.path.parent(path) ?? "."
+        std.sys.Fs.make_dir_all(parent)?
+        try {
+            std.sys.Fs.create_dir_mode(path, 448)?
+            std.sys.Fs.stat(path)?
+        } catch {
+            // A concurrent launcher may have created it; validate that directory as usual.
+            std.sys.IoError { kind: .Exists, .. } => std.sys.Fs.stat(path)?,
+            e => fail e,
+        }
+    }
+    if stat.kind != .Dir || (stat.mode & 18) != 0 {
+        refuse("cache directory must be a directory not writable by other users: $path")?
+    }
+}
+
+priv fn resolve_commit(repository: str, url: str, revision: str, options: Options, env: Vec<str>, hooks: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError, std.Malformed } {
+    let mirror = std.path.join(repository, "mirror.git")
+    let refs = std.path.join(repository, "refs")
+    private_dir(refs)?
+    let record = std.path.join(refs, digest([revision.clone()]))
+    if !options.refresh && std.sys.Fs.exists(record)? {
+        return std.sys.Fs.read_text(record)?.trim()
+    }
+    if options.offline { refuse("requested ref is not cached; run once without --offline")? }
+    if !std.sys.Fs.exists(mirror)? {
+        let staging = std.path.join(repository, "mirror.pending")
+        std.sys.Fs.remove_tree(staging)?
+        std.sys.Stdio.eprintln("bldx: fetching $url")
+        let _ = git(["clone", "--mirror", "--", url.clone(), staging.clone()], "", env, hooks)?
+        std.sys.Fs.rename(staging, mirror)?
+    }
+    // Fetch the exact request, including HEAD so a changed remote default branch is honored.
+    let requested = if revision.is_empty() { "HEAD" } else { revision.clone() }
+    let _ = git(["--git-dir", mirror.clone(), "fetch", "--force", "--no-tags", "origin", requested], "", env, hooks)?
+    let commit = git(["--git-dir", mirror, "rev-parse", "--verify", "FETCH_HEAD^{commit}"], "", env, hooks)?.trim()
+    std.sys.write_text(record, commit)?
+    commit
+}
+
+priv fn checkout_commit(repository: str, commit: str, env: Vec<str>, hooks: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let checkouts = std.path.join(repository, "checkouts")
+    private_dir(checkouts)?
+    let checkout = std.path.join(checkouts, commit)
+    if !std.sys.Fs.exists(checkout)? {
+        let staging = std.path.join(repository, "checkout.pending")
+        std.sys.Fs.remove_tree(staging)?
+        let mirror = std.path.join(repository, "mirror.git")
+        let _ = git(["clone", "--no-hardlinks", "--no-checkout", "--", mirror, staging.clone()], "", env, hooks)?
+        let _ = git(["checkout", "--detach", commit.clone()], staging, env, hooks)?
+        std.sys.Fs.rename(staging, checkout)?
+    }
+    checkout
+}
