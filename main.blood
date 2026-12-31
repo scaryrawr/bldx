@@ -11,7 +11,7 @@ pub fn refuse(message: str) fails { Error } {
 
 /// Keep the shared cache lease through exec; the kernel releases it on process exit.
 pub extern service LeaseSys {
-    fn set_flags(fd: i32, command: i32, flags: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn set_flags(fd: i32, command: i32, ...flags: i32) -> i32 fails { std.os.Errno } = "fcntl"
 }
 
 pub fn main() -> u8 {
